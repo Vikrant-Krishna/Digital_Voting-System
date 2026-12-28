@@ -12,6 +12,8 @@ const ids = {
 };
 async function initialize() {
   await client.connect();
+  // Await session expiry setup so connection failures follow the API retry path.
+  await collection('sessions').createIndex({expires:1},{expireAfterSeconds:0});
   await Promise.all(Object.entries(ids).map(async ([name,key]) => {
     const c = collection(name);
     await c.createIndex({[key]:1}, {unique:true});

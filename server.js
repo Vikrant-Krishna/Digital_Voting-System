@@ -19,7 +19,7 @@ app.use('/api',route(async (req,res,next)=>{
   next();
 }));
 app.use('/api',session({
-  store:MongoStore.create({client,dbName:db.databaseName}),
+  store:MongoStore.create({client,dbName:db.databaseName,autoRemove:'disabled'}),
   secret:process.env.SESSION_SECRET || require('crypto').randomBytes(32).toString('hex'),
   resave:false, saveUninitialized:false, proxy:production,
   cookie:{httpOnly:true,sameSite:'lax',secure:production,maxAge:8*60*60*1000}
@@ -259,6 +259,8 @@ app.use('/api',(err,req,res,next)=>{
   if (err.code===11000) return res.status(409).json({error:'A record with these details already exists.'});
   if (err.status>=400 && err.status<500) return res.status(err.status).json({error:err.message});
   console.error(err.name,err.code);
+  if (err.name==='MongoServerSelectionError' || err.name==='MongoNetworkError')
+    return res.status(503).json({error:'The database is temporarily unavailable. Please try again shortly.'});
   res.status(500).json({error:'Database request failed. Check MongoDB configuration.'});
 });
 app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));

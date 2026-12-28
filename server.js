@@ -1,80 +1,271 @@
-require('dotenv').config();
 const express = require('express');
 const session = require('express-session');
+const MongoStore = require('connect-mongo');
 const bcrypt = require('bcryptjs');
 const path = require('path');
-const db = require('./db');
+const {client, db, collection: col, ids, initialize, nextId} = require('./db');
 const app = express();
+const production = process.env.NODE_ENV === 'production';
+if (production && (!process.env.SESSION_SECRET || !process.env.MONGODB_URI))
+  throw Error('Set SESSION_SECRET and MONGODB_URI before deployment.');
 app.use(express.json());
-app.use(express.urlencoded({ extended: false }));
-app.use(session({ secret: process.env.SESSION_SECRET || 'development-only-change-me', resave: false, saveUninitialized: false, cookie: { httpOnly: true, sameSite: 'lax', maxAge: 8 * 60 * 60 * 1000 } }));
-app.use(express.static(path.join(__dirname, 'public')));
-const asyncRoute = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-const fail = (res, code, message) => res.status(code).json({ error: message });
-// The supplied schema uses integer primary keys without AUTO_INCREMENT, so generate the next ID explicitly.
-async function nextId(table, column, executor = db) {
-  const [rows] = await executor.execute(`SELECT COALESCE(MAX(${column}), 0) + 1 AS nextId FROM ${table}`);
-  return rows[0].nextId;
-}
-const studentOnly = (req, res, next) => req.session.user?.role === 'student' ? next() : fail(res, 401, 'Please sign in as a student.');
-const adminOnly = (req, res, next) => req.session.user?.role === 'admin' ? next() : fail(res, 401, 'Please sign in as an administrator.');
-const auth = (req, res, next) => req.session.user ? next() : fail(res, 401, 'Please sign in.');
-async function passwordMatches(input, stored) {
-  if (!stored) return false;
-  return /^\$2[aby]\$/.test(String(stored)) ? bcrypt.compare(input, stored) : input === String(stored);
-}
-app.get('/api/me', (req, res) => res.json({ user: req.session.user || null }));
-app.post('/api/student/login', asyncRoute(async (req, res) => {
-  const { Student_ID, password } = req.body;
-  if (!Student_ID || !password) return fail(res, 400, 'Enter your student ID and password.');
-  const [rows] = await db.execute('SELECT Student_ID, Name, Email, Branch, `Year`, Phone, Password FROM Student WHERE Student_ID = ?', [Student_ID]);
-  if (!rows.length || !await passwordMatches(password, rows[0].Password)) return fail(res, 401, 'Invalid student ID or password.');
-  const { Password, ...user } = rows[0]; req.session.user = { ...user, role: 'student' }; res.json({ user: req.session.user });
+app.use(express.urlencoded({extended:false}));
+app.use(express.static(path.join(__dirname,'public')));
+const route = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(next);
+let ready;
+app.use('/api',route(async (req,res,next)=>{
+  ready ||= initialize().catch(err=>{ ready = null; throw err; });
+  await ready;
+  next();
 }));
-app.post('/api/admin/login', asyncRoute(async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) return fail(res, 400, 'Enter your email and password.');
-  const [rows] = await db.execute('SELECT Admin_ID, Name, Email, Password FROM Admin WHERE Email = ?', [email]);
-  if (!rows.length || !await passwordMatches(password, rows[0].Password)) return fail(res, 401, 'Invalid administrator email or password.');
-  const { Password, ...user } = rows[0]; req.session.user = { ...user, role: 'admin' }; res.json({ user: req.session.user });
+app.use('/api',session({
+  store:MongoStore.create({client,dbName:db.databaseName}),
+  secret:process.env.SESSION_SECRET || require('crypto').randomBytes(32).toString('hex'),
+  resave:false, saveUninitialized:false, proxy:production,
+  cookie:{httpOnly:true,sameSite:'lax',secure:production,maxAge:8*60*60*1000}
 }));
-app.post('/api/logout', (req, res) => req.session.destroy(() => res.json({ ok: true })));
-app.get('/api/elections', asyncRoute(async (req, res) => { const [r] = await db.execute('SELECT Election_ID, Election_Name, Start_Date, End_Date, Status FROM Election ORDER BY Start_Date DESC'); res.json(r); }));
-app.get('/api/elections/:id', asyncRoute(async (req, res) => { const [r] = await db.execute('SELECT Election_ID, Election_Name, Start_Date, End_Date, Status FROM Election WHERE Election_ID = ?', [req.params.id]); if (!r.length) return fail(res,404,'Election not found.'); const [positions] = await db.execute('SELECT DISTINCT ep.Position_ID, ep.Position_Name, ep.Max_Winners FROM Election_Position ep JOIN Candidate c ON c.Position_ID=ep.Position_ID WHERE c.Election_ID=? ORDER BY ep.Position_ID', [req.params.id]); res.json({ ...r[0], positions }); }));
-app.get('/api/elections/:id/candidates', asyncRoute(async (req, res) => { const [r] = await db.execute('SELECT c.Candidate_ID, c.Election_ID, c.Position_ID, c.Manifesto, s.Name, s.Branch, s.`Year`, ep.Position_Name FROM Candidate c JOIN Student s ON s.Student_ID=c.Student_ID JOIN Election e ON e.Election_ID=c.Election_ID JOIN Election_Position ep ON ep.Position_ID=c.Position_ID WHERE c.Election_ID=? ORDER BY ep.Position_ID,s.Name', [req.params.id]); res.json(r); }));
-app.get('/api/students/:id', studentOnly, asyncRoute(async (req,res)=>{ if(String(req.session.user.Student_ID)!==String(req.params.id)) return fail(res,403,'You can only view your own profile.'); const [r]=await db.execute('SELECT Student_ID,Name,Email,Branch,`Year`,Phone FROM Student WHERE Student_ID=?',[req.params.id]); res.json(r[0]||{}); }));
-app.get('/api/verification-status/:electionId',studentOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT Verification_Status FROM Voter_Verification WHERE Student_ID=? AND Election_ID=?',[req.session.user.Student_ID,req.params.electionId]);res.json({verified:!!r.length&&String(r[0].Verification_Status).toLowerCase()==='verified'});}));
-app.put('/api/student/profile', studentOnly, asyncRoute(async(req,res)=>{const {Email,Branch,Year,Phone}=req.body; if(!Email||!Branch||!Year) return fail(res,400,'Email, branch and year are required.'); await db.execute('UPDATE Student SET Email=?,Branch=?,`Year`=?,Phone=? WHERE Student_ID=?',[Email,Branch,Year,Phone||null,req.session.user.Student_ID]); Object.assign(req.session.user,{Email,Branch,Year,Phone});res.json({user:req.session.user});}));
-app.get('/api/results/:electionId', asyncRoute(async(req,res)=>{const [e]=await db.execute('SELECT Status,End_Date FROM Election WHERE Election_ID=?',[req.params.electionId]);if(!e.length)return fail(res,404,'Election not found.');if(String(e[0].Status).toLowerCase()==='active'&&new Date(e[0].End_Date)>=new Date())return fail(res,403,'Results will be available after the election ends.'); const [r]=await db.execute('SELECT c.Candidate_ID,s.Name AS Candidate_Name,ep.Position_Name,COALESCE(er.Vote_Count,counts.Vote_Count,0) AS Vote_Count FROM Candidate c JOIN Student s ON s.Student_ID=c.Student_ID JOIN Election_Position ep ON ep.Position_ID=c.Position_ID LEFT JOIN Election_Result er ON er.Election_ID=c.Election_ID AND er.Position_ID=c.Position_ID AND er.Candidate_ID=c.Candidate_ID LEFT JOIN (SELECT Candidate_ID,Election_ID,COUNT(*) AS Vote_Count FROM Vote WHERE Election_ID=? GROUP BY Candidate_ID,Election_ID) counts ON counts.Candidate_ID=c.Candidate_ID AND counts.Election_ID=c.Election_ID WHERE c.Election_ID=? ORDER BY ep.Position_ID,Vote_Count DESC,s.Name',[req.params.electionId,req.params.electionId]);res.json(r);}));
-app.post('/api/votes',studentOnly,asyncRoute(async(req,res)=>{const {Election_ID,Candidate_ID}=req.body, sid=req.session.user.Student_ID;if(!Election_ID||!Candidate_ID)return fail(res,400,'Choose a candidate before confirming your vote.');const [e]=await db.execute('SELECT Status,Start_Date,End_Date FROM Election WHERE Election_ID=?',[Election_ID]);if(!e.length)return fail(res,404,'Election not found.');if(String(e[0].Status).toLowerCase()!=='active'||new Date(e[0].Start_Date)>new Date()||new Date(e[0].End_Date)<new Date())return fail(res,400,'This election is not active.');const [v]=await db.execute("SELECT Verification_Status FROM Voter_Verification WHERE Student_ID=? AND Election_ID=?",[sid,Election_ID]);if(!v.length||String(v[0].Verification_Status).toLowerCase()!=='verified')return fail(res,403,'You are not verified for this election.');const [c]=await db.execute('SELECT Candidate_ID FROM Candidate WHERE Candidate_ID=? AND Election_ID=?',[Candidate_ID,Election_ID]);if(!c.length)return fail(res,404,'Candidate not found for this election.');try{const voteId=await nextId('Vote','Vote_ID');await db.execute('INSERT INTO Vote (Vote_ID,Student_ID,Candidate_ID,Election_ID,Vote_Time) VALUES (?,?,?,?,NOW())',[voteId,sid,Candidate_ID,Election_ID]);}catch(err){if(err.code==='ER_DUP_ENTRY')return fail(res,409,'You have already voted in this election.');throw err;}res.status(201).json({message:'Your vote has been recorded successfully.'});}));
-app.get('/api/complaints/student/:studentId',studentOnly,asyncRoute(async(req,res)=>{if(String(req.session.user.Student_ID)!==String(req.params.studentId))return fail(res,403,'Access denied.');const [r]=await db.execute('SELECT c.Complaint_ID,c.Election_ID,e.Election_Name,c.Description,c.Status,c.Created_At FROM Complaint c JOIN Election e ON e.Election_ID=c.Election_ID WHERE c.Student_ID=? ORDER BY c.Created_At DESC',[req.params.studentId]);res.json(r);}));
-app.post('/api/complaints',studentOnly,asyncRoute(async(req,res)=>{const {Election_ID,Description}=req.body;if(!Election_ID||!Description?.trim())return fail(res,400,'Select an election and enter a description.');const [e]=await db.execute('SELECT Election_ID FROM Election WHERE Election_ID=?',[Election_ID]);if(!e.length)return fail(res,404,'Election not found.');const id=await nextId('Complaint','Complaint_ID');await db.execute("INSERT INTO Complaint (Complaint_ID,Student_ID,Election_ID,Description,Status,Created_At) VALUES (?,?,?,?,'Pending',NOW())",[id,req.session.user.Student_ID,Election_ID,Description.trim()]);res.status(201).json({message:'Complaint submitted.'});}));
-// Admin summary and CRUD. Every table/column identifier here follows the supplied schema.
-app.get('/api/admin/summary',adminOnly,asyncRoute(async(req,res)=>{const [[s]] = await db.execute('SELECT COUNT(*) n FROM Student');const [[e]] = await db.execute("SELECT COUNT(*) n FROM Election WHERE LOWER(Status)='active'");const [[c]] = await db.execute('SELECT COUNT(*) n FROM Candidate');const [[v]] = await db.execute('SELECT COUNT(*) n FROM Vote');const [[p]] = await db.execute("SELECT COUNT(*) n FROM Complaint WHERE LOWER(Status)='pending'");res.json({students:s.n,elections:e.n,candidates:c.n,votes:v.n,complaints:p.n});}));
-app.get('/api/admin/students',adminOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT Student_ID,Name,Email,Branch,`Year`,Phone FROM Student ORDER BY Name');res.json(r);}));
-app.post('/api/admin/students',adminOnly,asyncRoute(async(req,res)=>{const {Student_ID,Name,Email,Branch,Year,Phone,Password}=req.body;if(!Student_ID||!Name||!Email||!Branch||!Year||!Password)return fail(res,400,'Complete all required student fields.');await db.execute('INSERT INTO Student (Student_ID,Name,Email,Branch,`Year`,Phone,Password) VALUES (?,?,?,?,?,?,?)',[Student_ID,Name,Email,Branch,Year,Phone||null,await bcrypt.hash(Password,10)]);res.status(201).json({message:'Student created.'});}));
-app.put('/api/admin/students/:id',adminOnly,asyncRoute(async(req,res)=>{const {Name,Email,Branch,Year,Phone,Password}=req.body;if(!Name||!Email||!Branch||!Year)return fail(res,400,'Complete required fields.');if(Password)await db.execute('UPDATE Student SET Name=?,Email=?,Branch=?,`Year`=?,Phone=?,Password=? WHERE Student_ID=?',[Name,Email,Branch,Year,Phone||null,await bcrypt.hash(Password,10),req.params.id]);else await db.execute('UPDATE Student SET Name=?,Email=?,Branch=?,`Year`=?,Phone=? WHERE Student_ID=?',[Name,Email,Branch,Year,Phone||null,req.params.id]);res.json({message:'Student updated.'});}));
-app.delete('/api/admin/students/:id',adminOnly,asyncRoute(async(req,res)=>{await db.execute('DELETE FROM Student WHERE Student_ID=?',[req.params.id]);res.json({message:'Student deleted.'});}));
-app.get('/api/admin/elections',adminOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT * FROM Election ORDER BY Start_Date DESC');res.json(r);}));
-app.post('/api/admin/elections',adminOnly,asyncRoute(async(req,res)=>{const {Election_Name,Start_Date,End_Date,Status}=req.body;if(!Election_Name||!Start_Date||!End_Date||new Date(Start_Date)>new Date(End_Date))return fail(res,400,'Enter valid election details and dates.');const id=await nextId('Election','Election_ID');await db.execute('INSERT INTO Election (Election_ID,Election_Name,Start_Date,End_Date,Status) VALUES (?,?,?,?,?)',[id,Election_Name,Start_Date,End_Date,Status||'Upcoming']);res.status(201).json({message:'Election created.'});}));
-app.put('/api/admin/elections/:id',adminOnly,asyncRoute(async(req,res)=>{const {Election_Name,Start_Date,End_Date,Status}=req.body;if(!Election_Name||!Start_Date||!End_Date||new Date(Start_Date)>new Date(End_Date))return fail(res,400,'Enter valid election details and dates.');await db.execute('UPDATE Election SET Election_Name=?,Start_Date=?,End_Date=?,Status=? WHERE Election_ID=?',[Election_Name,Start_Date,End_Date,Status,req.params.id]);res.json({message:'Election updated.'});}));
-app.delete('/api/admin/elections/:id',adminOnly,asyncRoute(async(req,res)=>{await db.execute('DELETE FROM Election WHERE Election_ID=?',[req.params.id]);res.json({message:'Election deleted.'});}));
-app.get('/api/admin/positions',adminOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT Position_ID,Position_Name,Max_Winners FROM Election_Position');res.json(r);}));
-app.post('/api/admin/positions',adminOnly,asyncRoute(async(req,res)=>{const {Position_Name,Max_Winners}=req.body;if(!Position_Name||!Number.isInteger(Number(Max_Winners))||Number(Max_Winners)<1)return fail(res,400,'Enter a position name and positive winner count.');const id=await nextId('Election_Position','Position_ID');await db.execute('INSERT INTO Election_Position (Position_ID,Position_Name,Max_Winners) VALUES (?,?,?)',[id,Position_Name,Max_Winners]);res.status(201).json({message:'Position created.'});}));
-app.put('/api/admin/positions/:id',adminOnly,asyncRoute(async(req,res)=>{const {Position_Name,Max_Winners}=req.body;if(!Position_Name||Number(Max_Winners)<1)return fail(res,400,'Enter valid position details.');await db.execute('UPDATE Election_Position SET Position_Name=?,Max_Winners=? WHERE Position_ID=?',[Position_Name,Max_Winners,req.params.id]);res.json({message:'Position updated.'});}));
-app.delete('/api/admin/positions/:id',adminOnly,asyncRoute(async(req,res)=>{await db.execute('DELETE FROM Election_Position WHERE Position_ID=?',[req.params.id]);res.json({message:'Position deleted.'});}));
-app.get('/api/admin/candidates',adminOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT c.Candidate_ID,c.Student_ID,c.Election_ID,c.Position_ID,c.Manifesto,s.Name,s.Branch,s.`Year`,e.Election_Name,ep.Position_Name FROM Candidate c JOIN Student s ON s.Student_ID=c.Student_ID JOIN Election e ON e.Election_ID=c.Election_ID JOIN Election_Position ep ON ep.Position_ID=c.Position_ID ORDER BY e.Election_ID');res.json(r);}));
-app.post('/api/admin/candidates',adminOnly,asyncRoute(async(req,res)=>{const {Student_ID,Election_ID,Position_ID,Manifesto}=req.body;if(!Student_ID||!Election_ID||!Position_ID)return fail(res,400,'Select a student, election and position.');const id=await nextId('Candidate','Candidate_ID');await db.execute('INSERT INTO Candidate (Candidate_ID,Student_ID,Election_ID,Position_ID,Manifesto) VALUES (?,?,?,?,?)',[id,Student_ID,Election_ID,Position_ID,Manifesto||'']);res.status(201).json({message:'Candidate added.'});}));
-app.put('/api/admin/candidates/:id',adminOnly,asyncRoute(async(req,res)=>{const {Student_ID,Election_ID,Position_ID,Manifesto}=req.body;await db.execute('UPDATE Candidate SET Student_ID=?,Election_ID=?,Position_ID=?,Manifesto=? WHERE Candidate_ID=?',[Student_ID,Election_ID,Position_ID,Manifesto||'',req.params.id]);res.json({message:'Candidate updated.'});}));
-app.delete('/api/admin/candidates/:id',adminOnly,asyncRoute(async(req,res)=>{await db.execute('DELETE FROM Candidate WHERE Candidate_ID=?',[req.params.id]);res.json({message:'Candidate deleted.'});}));
-app.get('/api/admin/verification',adminOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT v.Verification_ID,v.Student_ID,v.Election_ID,v.Verification_Status,v.Verified_At,s.Name,e.Election_Name FROM Voter_Verification v JOIN Student s ON s.Student_ID=v.Student_ID JOIN Election e ON e.Election_ID=v.Election_ID ORDER BY e.Election_ID,s.Name');res.json(r);}));
-app.put('/api/admin/verification/:id',adminOnly,asyncRoute(async(req,res)=>{const status=req.body.Verification_Status;if(!['Verified','Unverified'].includes(status))return fail(res,400,'Status must be Verified or Unverified.');await db.execute('UPDATE Voter_Verification SET Verification_Status=?,Verified_At=IF(?=\'Verified\',NOW(),NULL) WHERE Verification_ID=?',[status,status,req.params.id]);res.json({message:'Verification updated.'});}));
-app.post('/api/admin/verification',adminOnly,asyncRoute(async(req,res)=>{const {Student_ID,Election_ID,Verification_Status}=req.body;const status=Verification_Status==='Verified'?'Verified':'Unverified';const id=await nextId('Voter_Verification','Verification_ID');await db.execute('INSERT INTO Voter_Verification (Verification_ID,Student_ID,Election_ID,Verification_Status,Verified_At) VALUES (?,?,?,?,IF(?=\'Verified\',NOW(),NULL)) ON DUPLICATE KEY UPDATE Verification_Status=VALUES(Verification_Status),Verified_At=VALUES(Verified_At)',[id,Student_ID,Election_ID,status,status]);res.status(201).json({message:'Voter verification saved.'});}));
-app.get('/api/admin/votes',adminOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT v.Vote_ID,v.Student_ID,s.Name AS Student_Name,v.Candidate_ID,cs.Name AS Candidate_Name,v.Election_ID,e.Election_Name,v.Vote_Time FROM Vote v JOIN Student s ON s.Student_ID=v.Student_ID JOIN Candidate c ON c.Candidate_ID=v.Candidate_ID JOIN Student cs ON cs.Student_ID=c.Student_ID JOIN Election e ON e.Election_ID=v.Election_ID ORDER BY v.Vote_Time DESC');res.json(r);}));
-app.post('/api/admin/results/:electionId/generate',adminOnly,asyncRoute(async(req,res)=>{const id=req.params.electionId;const [e]=await db.execute('SELECT Election_ID,Status,End_Date FROM Election WHERE Election_ID=?',[id]);if(!e.length)return fail(res,404,'Election not found.');if(String(e[0].Status).toLowerCase()==='active'&&new Date(e[0].End_Date)>=new Date())return fail(res,400,'End the election before generating results.');const conn=await db.getConnection();try{await conn.beginTransaction();const [counts]=await conn.execute('SELECT c.Candidate_ID,c.Position_ID,COUNT(v.Vote_ID) AS Vote_Count FROM Candidate c LEFT JOIN Vote v ON v.Candidate_ID=c.Candidate_ID AND v.Election_ID=c.Election_ID WHERE c.Election_ID=? GROUP BY c.Candidate_ID,c.Position_ID',[id]);for(const x of counts){const [existing]=await conn.execute('SELECT Result_ID FROM Election_Result WHERE Election_ID=? AND Position_ID=? AND Candidate_ID=? LIMIT 1',[id,x.Position_ID,x.Candidate_ID]);if(existing.length)await conn.execute('UPDATE Election_Result SET Vote_Count=? WHERE Result_ID=?',[x.Vote_Count,existing[0].Result_ID]);else{const resultId=await nextId('Election_Result','Result_ID',conn);await conn.execute('INSERT INTO Election_Result (Result_ID,Election_ID,Position_ID,Candidate_ID,Vote_Count) VALUES (?,?,?,?,?)',[resultId,id,x.Position_ID,x.Candidate_ID,x.Vote_Count]);}}await conn.commit();res.json({message:'Results generated.',results:counts});}catch(err){await conn.rollback();throw err;}finally{conn.release();}}));
-app.get('/api/admin/complaints',adminOnly,asyncRoute(async(req,res)=>{const [r]=await db.execute('SELECT c.Complaint_ID,c.Student_ID,s.Name AS Student_Name,c.Election_ID,e.Election_Name,c.Description,c.Status,c.Created_At FROM Complaint c JOIN Student s ON s.Student_ID=c.Student_ID JOIN Election e ON e.Election_ID=c.Election_ID ORDER BY c.Created_At DESC');res.json(r);}));
-app.put('/api/admin/complaints/:id',adminOnly,asyncRoute(async(req,res)=>{const status=req.body.Status;if(!['Pending','Resolved'].includes(status))return fail(res,400,'Status must be Pending or Resolved.');await db.execute('UPDATE Complaint SET Status=? WHERE Complaint_ID=?',[status,req.params.id]);res.json({message:'Complaint status updated.'});}));
-app.use('/api', (err,req,res,next)=>{console.error(err);if(err.code==='ER_DUP_ENTRY')return fail(res,409,'A record with these details already exists.');if(err.code==='ER_NO_REFERENCED_ROW_2')return fail(res,400,'Select valid related records.');if(err.code==='ER_ROW_IS_REFERENCED_2')return fail(res,409,'This record is in use and cannot be deleted.');res.status(500).json({error:'A database error occurred. Check the server configuration and try again.'});});
+function check(ok,message,status=400) {
+  if (!ok) throw Object.assign(Error(message),{status});
+}
+function id(value) {
+  check(['number','string'].includes(typeof value) && Number.isSafeInteger(+value) && +value>0,'Invalid ID.');
+  return +value;
+}
+function field(value) {
+  check(typeof value==='string' && value.trim(),'Complete all required fields.');
+  return value.trim();
+}
+const today = ()=>new Date().toISOString().slice(0,10);
+const active = e=>e.Status.toLowerCase()==='active' && e.Start_Date<=today() && today()<=e.End_Date;
+const ended = e=>['completed','ended','closed'].includes(e.Status.toLowerCase()) || e.End_Date<today();
+const only = role => (req,res,next)=>req.session.user?.role===role ? next() : res.status(401).json({error:'Please sign in as '+role+'.'});
+const student = only('student');
+const sid = req=>req.session.user.Student_ID;
+const projection = {_id:0,Password:0};
+async function get(name,value) {
+  const row = await col(name).findOne({[ids[name]]:id(value)},{projection});
+  check(row,name+' not found.',404);
+  return row;
+}
+const list = (name,filter={},sort={})=>col(name).find(filter,{projection,sort}).toArray();
+app.get('/api/me',(req,res)=>res.json({user:req.session.user || null}));
+for (const role of ['admin','student']) {
+  app.post('/api/'+role+'/login',route(async(req,res)=>{
+    const admin = role==='admin';
+    const filter = admin ? {Email:field(req.body.email).toLowerCase()} : {Student_ID:id(req.body.Student_ID)};
+    const row = await col(admin?'Admin':'Student').findOne(filter,{projection:{_id:0}});
+    check(row && typeof req.body.password==='string' && await bcrypt.compare(req.body.password,row.Password),'Invalid login details.',401);
+    delete row.Password;
+    await new Promise((resolve,reject)=>req.session.regenerate(err=>err?reject(err):resolve()));
+    req.session.user = {...row,role};
+    res.json({user:req.session.user});
+  }));
+}
+app.post('/api/logout',(req,res,next)=>req.session.destroy(err=>err?next(err):res.json({ok:true})));
+
+function join(name,key=ids[name],as=name,localField=key) {
+  return [{$lookup:{from:name,localField,foreignField:key,as}},{$unwind:'$'+as}];
+}
+function candidates(filter,admin=false) {
+  return col('Candidate').aggregate([
+    {$match:filter}, ...join('Student'), ...join('Election_Position'), ...join('Election'),
+    {$project:{_id:0,Candidate_ID:1,Election_ID:1,Position_ID:1,Manifesto:1,
+      Name:'$Student.Name',Branch:'$Student.Branch',Year:'$Student.Year',Position_Name:'$Election_Position.Position_Name',
+      ...(admin?{Student_ID:1,Election_Name:'$Election.Election_Name'}:{})}},
+    {$sort:{Election_ID:1,Position_ID:1,Name:1}}
+  ]).toArray();
+}
+app.get('/api/elections',route(async(req,res)=>res.json(await list('Election',{},{Start_Date:-1}))));
+app.get('/api/elections/:id',route(async(req,res)=>{
+  const e = await get('Election',req.params.id);
+  const positions = await col('Candidate').distinct('Position_ID',{Election_ID:e.Election_ID});
+  res.json({...e,positions:await list('Election_Position',{Position_ID:{$in:positions}})});
+}));
+app.get('/api/elections/:id/candidates',route(async(req,res)=>res.json(await candidates({Election_ID:id(req.params.id)}))));
+app.get('/api/students/:id',student,route(async(req,res)=>{
+  check(sid(req)===id(req.params.id),'Access denied.',403);
+  res.json(await get('Student',sid(req)));
+}));
+function profile(b) {
+  return {Email:field(b.Email).toLowerCase(),Branch:field(b.Branch),Year:id(b.Year),Phone:String(b.Phone||'')};
+}
+app.put('/api/student/profile',student,route(async(req,res)=>{
+  const changes = profile(req.body);
+  await col('Student').updateOne({Student_ID:sid(req)},{$set:changes});
+  res.json({user:Object.assign(req.session.user,changes)});
+}));
+const verified = async (Student_ID,Election_ID)=>!!await col('Voter_Verification').findOne({Student_ID,Election_ID,Verification_Status:'Verified'});
+app.get('/api/verification-status/:electionId',student,route(async(req,res)=>{
+  res.json({verified:await verified(sid(req),id(req.params.electionId))});
+}));
+app.post('/api/votes',student,route(async(req,res)=>{
+  const Student_ID=sid(req), Election_ID=id(req.body.Election_ID), Candidate_ID=id(req.body.Candidate_ID);
+  check(active(await get('Election',Election_ID)),'This election is not active.');
+  check(await verified(Student_ID,Election_ID),'You are not verified for this election.',403);
+  check((await get('Candidate',Candidate_ID)).Election_ID===Election_ID,'Candidate not found for this election.',404);
+  try {
+    await col('Vote').insertOne({Vote_ID:await nextId('Vote'),Student_ID,Election_ID,Candidate_ID,Vote_Time:new Date()});
+  } catch(err) {
+    check(err.code!==11000,'You have already voted in this election.',409);
+    throw err;
+  }
+  res.status(201).json({message:'Your vote has been recorded successfully.'});
+}));
+app.post('/api/complaints',student,route(async(req,res)=>{
+  const {Election_ID}=await get('Election',req.body.Election_ID);
+  await col('Complaint').insertOne({Complaint_ID:await nextId('Complaint'),Student_ID:sid(req),Election_ID,
+    Description:field(req.body.Description),Created_At:new Date(),Status:'Pending'});
+  res.status(201).json({message:'Complaint submitted.'});
+}));
+function related(name,filter={}) {
+  return col(name).aggregate([{$match:filter},...join('Student'),...join('Election'),
+    {$set:{Name:'$Student.Name',Election_Name:'$Election.Election_Name'}},{$unset:['_id','Student','Election']},
+    {$sort:name==='Complaint'?{Created_At:-1}:{Election_ID:1,Name:1}}]).toArray();
+}
+app.get('/api/complaints/student/:studentId',student,route(async(req,res)=>{
+  check(sid(req)===id(req.params.studentId),'Access denied.',403);
+  res.json(await related('Complaint',{Student_ID:sid(req)}));
+}));
+
+async function results(Election_ID,save) {
+  check(ended(await get('Election',Election_ID)),'Results will be available after the election ends.',save?400:403);
+  const counts=await col('Vote').aggregate([{$match:{Election_ID}},{$group:{_id:'$Candidate_ID',n:{$sum:1}}}]).toArray();
+  const votes=new Map(counts.map(x=>[x._id,x.n]));
+  const rows=await candidates({Election_ID});
+  const output=[];
+  for (const {Candidate_ID,Position_ID,Name,Position_Name} of rows) {
+    const key={Election_ID,Position_ID,Candidate_ID};
+    const Vote_Count=votes.get(Candidate_ID)||0;
+    if (save) await col('Election_Result').updateOne(key,{$set:{Vote_Count},$setOnInsert:{Result_ID:await nextId('Election_Result')}},{upsert:true});
+    output.push({Candidate_ID,Position_ID,Candidate_Name:Name,Position_Name,Vote_Count});
+  }
+  return output.sort((a,b)=>a.Position_ID-b.Position_ID || b.Vote_Count-a.Vote_Count);
+}
+app.get('/api/results/:electionId',route(async(req,res)=>res.json(await results(id(req.params.electionId),false))));
+app.use('/api/admin',only('admin'));
+app.post('/api/admin/results/:electionId/generate',route(async(req,res)=>{
+  res.json({message:'Results generated.',results:await results(id(req.params.electionId),true)});
+}));
+app.get('/api/admin/summary',route(async(req,res)=>{
+  const [students,elections,candidates,votes,complaints]=await Promise.all([
+    col('Student').countDocuments(), col('Election').countDocuments({Status:/^active$/i,Start_Date:{$lte:today()},End_Date:{$gte:today()}}),
+    col('Candidate').countDocuments(),col('Vote').countDocuments(),col('Complaint').countDocuments({Status:'Pending'})
+  ]);
+  res.json({students,elections,candidates,votes,complaints});
+}));
+function date(value) {
+  check(typeof value==='string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString().slice(0,10)===value,'Enter a valid date.');
+  return value;
+}
+const resources = {
+  students:{
+    name:'Student', sort:{Name:1}, references:['Candidate','Vote','Complaint','Voter_Verification'],
+    async data(b,create) {
+      const row={...profile(b),Name:field(b.Name)};
+      if (create) row.Student_ID=id(b.Student_ID);
+      if (create || b.Password) {
+        field(b.Password);
+        row.Password=await bcrypt.hash(b.Password,10);
+      }
+      return row;
+    }
+  },
+  elections:{
+    name:'Election',sort:{Start_Date:-1},references:['Candidate','Vote','Complaint','Voter_Verification','Election_Result'],
+    data(b) {
+      const Start_Date=date(b.Start_Date), End_Date=date(b.End_Date);
+      check(Start_Date<=End_Date,'Enter valid election dates.');
+      return {Election_Name:field(b.Election_Name),Start_Date,End_Date,Status:field(b.Status||'Upcoming')};
+    }
+  },
+  positions:{
+    name:'Election_Position',references:['Candidate','Election_Result'],
+    data:b=>({Position_Name:field(b.Position_Name),Max_Winners:id(b.Max_Winners)})
+  },
+  candidates:{
+    name:'Candidate',references:['Vote','Election_Result'],
+    async data(b) {
+      const {Student_ID}=await get('Student',b.Student_ID);
+      const {Election_ID}=await get('Election',b.Election_ID);
+      const {Position_ID}=await get('Election_Position',b.Position_ID);
+      return {Student_ID,Election_ID,Position_ID,Manifesto:String(b.Manifesto||'')};
+    }
+  }
+};
+for (const [slug,{name,sort,references,data}] of Object.entries(resources)) {
+  const url='/api/admin/'+slug, key=ids[name], c=col(name);
+  app.get(url,route(async(req,res)=>res.json(name==='Candidate'?await candidates({},true):await list(name,{},sort))));
+  app.post(url,route(async(req,res)=>{
+    const row=await data(req.body,true);
+    row[key] ??= await nextId(name);
+    await c.insertOne(row);
+    res.status(201).json({message:'Record created.'});
+  }));
+  app.put(url+'/:id',route(async(req,res)=>{
+    const filter={[key]:id(req.params.id)};
+    const changes=await data(req.body,false);
+    if (name==='Candidate' && await col('Vote').findOne(filter)) {
+      const old=await get(name,req.params.id);
+      check(['Student_ID','Position_ID','Election_ID'].every(k=>old[k]===changes[k]),'Candidate already has votes.',409);
+    }
+    check((await c.updateOne(filter,{$set:changes})).matchedCount,'Record not found.',404);
+    res.json({message:'Record updated.'});
+  }));
+  app.delete(url+'/:id',route(async(req,res)=>{
+    const filter={[key]:id(req.params.id)};
+    for (const other of references)
+      check(!await col(other).findOne(filter),'This record is in use and cannot be deleted.',409);
+    check((await c.deleteOne(filter)).deletedCount,'Record not found.',404);
+    res.json({message:'Record deleted.'});
+  }));
+}
+app.get('/api/admin/verification',route(async(req,res)=>res.json(await related('Voter_Verification'))));
+function verification(Verification_Status) {
+  check(['Verified','Unverified'].includes(Verification_Status),'Invalid verification status.');
+  return {Verification_Status,Verified_At:Verification_Status==='Verified'?new Date():null};
+}
+app.post('/api/admin/verification',route(async(req,res)=>{
+  const {Student_ID}=await get('Student',req.body.Student_ID);
+  const {Election_ID}=await get('Election',req.body.Election_ID);
+  await col('Voter_Verification').updateOne({Student_ID,Election_ID},{$set:verification(req.body.Verification_Status),
+    $setOnInsert:{Verification_ID:await nextId('Voter_Verification')}},{upsert:true});
+  res.status(201).json({message:'Voter verification saved.'});
+}));
+app.put('/api/admin/verification/:id',route(async(req,res)=>{
+  const result=await col('Voter_Verification').updateOne({Verification_ID:id(req.params.id)},{$set:verification(req.body.Verification_Status)});
+  check(result.matchedCount,'Verification not found.',404);
+  res.json({message:'Verification updated.'});
+}));
+app.get('/api/admin/votes',route(async(req,res)=>{
+  res.json(await col('Vote').aggregate([...join('Student'),...join('Candidate'),...join('Election'),
+    ...join('Student','Student_ID','Nominee','Candidate.Student_ID'),
+    {$project:{_id:0,Vote_ID:1,Student_ID:1,Candidate_ID:1,Election_ID:1,Vote_Time:1,
+      Student_Name:'$Student.Name',Candidate_Name:'$Nominee.Name',Election_Name:'$Election.Election_Name'}},
+    {$sort:{Vote_Time:-1}}]).toArray());
+}));
+app.get('/api/admin/complaints',route(async(req,res)=>{
+  const rows=await related('Complaint');
+  res.json(rows.map(({Name,...row})=>({...row,Student_Name:Name})));
+}));
+app.put('/api/admin/complaints/:id',route(async(req,res)=>{
+  const {Status}=req.body;
+  check(['Pending','Resolved'].includes(Status),'Invalid status.');
+  const result=await col('Complaint').updateOne({Complaint_ID:id(req.params.id)},{$set:{Status}});
+  check(result.matchedCount,'Complaint not found.',404);
+  res.json({message:'Complaint status updated.'});
+}));
+app.use('/api',(err,req,res,next)=>{
+  if (err.code===11000) return res.status(409).json({error:'A record with these details already exists.'});
+  if (err.status>=400 && err.status<500) return res.status(err.status).json({error:err.message});
+  console.error(err.name,err.code);
+  res.status(500).json({error:'Database request failed. Check MongoDB configuration.'});
+});
 app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
-const port=process.env.PORT||5000;
-app.listen(port,()=>console.log(`Voting portal running at http://localhost:${port}`));
+module.exports=app;
+if (require.main===module) {
+  const port=process.env.PORT||5000;
+  ready=initialize();
+  ready.then(()=>app.listen(port,()=>console.log('Voting portal running on port '+port)))
+    .catch(async err=>{console.error('MongoDB startup failed:',err.name,err.code);await client.close();process.exitCode=1;});
+}
